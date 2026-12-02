@@ -33,6 +33,7 @@ static DEFINE_MUTEX(omen_state_file_lock);
 
 int omen_state_file_get(struct omen_state_file *file, const char *path)
 {
+	struct file *fp;
 	int ret;
 
 	mutex_lock(&omen_state_file_lock);
@@ -42,6 +43,22 @@ int omen_state_file_get(struct omen_state_file *file, const char *path)
 	}
 
 	ret = kern_path(path, 0, &file->path);
+	if (ret == -ENOENT) {
+		/*
+		 * The file is created on first use. Do it here, in process
+		 * context, so the workqueue only ever has to reopen an
+		 * existing dentry.
+		 */
+		fp = filp_open(path, O_WRONLY | O_CREAT, 0664);
+		if (IS_ERR(fp)) {
+			mutex_unlock(&omen_state_file_lock);
+			return PTR_ERR(fp);
+		}
+		file->path = fp->f_path;
+		path_get(&file->path);
+		filp_close(fp, NULL);
+		ret = 0;
+	}
 	if (!ret)
 		file->valid = true;
 	mutex_unlock(&omen_state_file_lock);
