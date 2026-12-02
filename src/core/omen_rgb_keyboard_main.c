@@ -186,6 +186,7 @@ static void __exit hp_wmi_exit(void)
 	/* Stop animations and cleanup */
 	animation_cleanup();
 	flush_animation_state();
+	omen_state_cleanup();
 
 	omen_fan_cleanup();
 

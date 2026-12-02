@@ -212,6 +212,8 @@ static bool fan_persist_ready;
 static struct omen_fan_persist fan_persist_pending;
 static bool fan_persist_pending_valid;
 static struct work_struct fan_persist_work;
+static struct omen_state_file fan_state_file;
+static struct omen_state_file fan_max_rpm_file;
 
 static void fan_preset_curve_install(const char *name);
 static int fan_victus_wmi_speed_set(u8 cpu_spd);
@@ -1374,10 +1376,7 @@ static void fan_max_keepalive_fn(struct work_struct *work)
 static void fan_persist_work_fn(struct work_struct *work)
 {
 	struct omen_fan_persist st;
-	struct file *fp;
-	loff_t pos = 0;
 	ssize_t written;
-	int err;
 
 	mutex_lock(&fan_persist_mutex);
 	if (!fan_persist_pending_valid) {
@@ -1388,18 +1387,14 @@ static void fan_persist_work_fn(struct work_struct *work)
 	fan_persist_pending_valid = false;
 	mutex_unlock(&fan_persist_mutex);
 
-	fp = filp_open(FAN_STATE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (IS_ERR(fp)) {
-		pr_warn("fan state save failed: %ld\n", PTR_ERR(fp));
-		return;
-	}
-	written = kernel_write(fp, &st, sizeof(st), &pos);
-	err = filp_close(fp, NULL);
-	if (written != (ssize_t)sizeof(st))
+	written = omen_state_file_write(&fan_state_file, &st, sizeof(st));
+	if (written == -ENOENT)
+		return;	/* path could not be resolved at setup */
+	if (written < 0)
+		pr_warn("fan state save failed: %zd\n", written);
+	else if (written != (ssize_t)sizeof(st))
 		pr_warn("fan state save failed: write returned %zd of %zu bytes\n",
 			written, sizeof(st));
-	else if (err)
-		pr_warn("fan state save failed: close returned %d\n", err);
 }
 
 static void fan_persist_save(void)
@@ -1408,6 +1403,10 @@ static void fan_persist_save(void)
 
 	if (!fan_persist_ready)
 		return;
+
+	/* Resolve from process context; the save worker may not be able to. */
+	if (!fan_state_file.valid)
+		omen_state_file_get(&fan_state_file, FAN_STATE_PATH);
 
 	mutex_lock(&fan_persist_mutex);
 	mutex_lock(&fan_lock);
@@ -2394,10 +2393,7 @@ static struct attribute_group fan_attr_group = {
 static void fan_max_rpm_save_work(struct work_struct *work)
 {
 	struct omen_max_rpm_state st;
-	struct file *fp;
-	loff_t pos = 0;
 	ssize_t written;
-	int err;
 
 	mutex_lock(&fan_max_rpm_mutex);
 	if (!fan_max_rpm_save_pending) {
@@ -2409,18 +2405,14 @@ static void fan_max_rpm_save_work(struct work_struct *work)
 	fan_max_rpm_save_pending = false;
 	mutex_unlock(&fan_max_rpm_mutex);
 
-	fp = filp_open(FAN_MAX_RPM_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (IS_ERR(fp)) {
-		pr_warn("max rpm save failed: %ld\n", PTR_ERR(fp));
-		return;
-	}
-	written = kernel_write(fp, &st, sizeof(st), &pos);
-	err = filp_close(fp, NULL);
-	if (written != sizeof(st))
+	written = omen_state_file_write(&fan_max_rpm_file, &st, sizeof(st));
+	if (written == -ENOENT)
+		return;	/* path could not be resolved at setup */
+	if (written < 0)
+		pr_warn("max rpm save failed: %zd\n", written);
+	else if (written != (ssize_t)sizeof(st))
 		pr_warn("max rpm save failed: write returned %zd of %zu bytes\n",
 			written, sizeof(st));
-	else if (err)
-		pr_warn("max rpm save failed: close returned %d\n", err);
 	else
 		pr_info("max fan RPM stored: cpu %u gpu %u\n",
 			st.cpu_rpm, st.gpu_rpm);
@@ -2651,6 +2643,18 @@ int omen_fan_setup(struct platform_device *pdev)
 	if (fan_iface == OMEN_FAN_IF_VICTUS_S)
 		fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
 
+	/*
+	 * Resolve the state paths here, in probe context: workqueue lookups
+	 * of absolute /var/lib paths have been observed to fail with -ENOENT.
+	 */
+	ret = omen_state_file_get(&fan_state_file, FAN_STATE_PATH);
+	if (ret)
+		pr_warn("fan state path %s unavailable: %d\n", FAN_STATE_PATH, ret);
+	ret = omen_state_file_get(&fan_max_rpm_file, FAN_MAX_RPM_PATH);
+	if (ret)
+		pr_warn("max rpm state path %s unavailable: %d\n",
+			FAN_MAX_RPM_PATH, ret);
+
 	if (!fan_persist_load(&loaded))
 		have_persist = true;
 
@@ -2716,6 +2720,8 @@ void omen_fan_cleanup(void)
 	cancel_work_sync(&fan_persist_work);
 	flush_work(&fan_max_rpm_work);
 	cancel_work_sync(&fan_max_rpm_work);
+	omen_state_file_put(&fan_state_file);
+	omen_state_file_put(&fan_max_rpm_file);
 
 #if IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)
 	if (platform_profile_registered) {
