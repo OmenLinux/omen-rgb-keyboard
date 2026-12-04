@@ -5,3 +5,8 @@
 *.symvers
 *.order
 *.ko
+
+# Fuzzing: built harnesses and the scratch corpus libFuzzer grows at
+# runtime. fuzz/corpus/ holds the curated seed inputs and stays tracked.
+/fuzz/bin/
+/fuzz/out/

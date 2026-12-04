@@ -69,23 +69,12 @@ static struct attribute_group zone_attribute_group = {
 
 int parse_rgb(const char *buf, struct platform_zone *zone)
 {
-	unsigned long rgb;
-	int ret;
-	union color_union {
-		struct color_platform cp;
-		int package;
-	} repackager;
+	int ret = zones_parse_rgb(buf, &zone->colors);
 
-	ret = kstrtoul(buf, 16, &rgb);
 	if (ret)
 		return ret;
-	if (rgb > 0xFFFFFF)
-		return -EINVAL;
-
-	repackager.package = rgb;
 	pr_debug("r:%d g:%d b:%d\n",
-		 repackager.cp.red, repackager.cp.green, repackager.cp.blue);
-	zone->colors = repackager.cp;
+		 zone->colors.red, zone->colors.green, zone->colors.blue);
 	return 0;
 }
 

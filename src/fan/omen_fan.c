@@ -53,6 +53,8 @@
 #include <linux/platform_profile.h>
 #endif
 
+#include "omen_fan_parse.h"
+
 #include "omen_fan.h"
 #include "omen_state.h"
 #include "omen_wmi.h"
@@ -76,7 +78,6 @@ enum omen_fan_iface {
 #define ACPI_AC_CLASS "ac_adapter"
 #endif
 
-#define MAX_CURVE_POINTS	8
 #define FAN_CURVE_HYST_C	3
 
 #define FAN_STATE_PATH		"/var/lib/omen-rgb-keyboard/fan_state"
@@ -1757,90 +1758,6 @@ static ssize_t fan_curve_show(struct device *dev,
 	return n;
 }
 
-/* Word match that never reads past end. */
-static bool fan_curve_span_is(const char *s, const char *end, const char *word)
-{
-	size_t n = strlen(word);
-
-	if (s > end || (size_t)(end - s) < n)
-		return false;
-	if (memcmp(s, word, n))
-		return false;
-	if ((size_t)(end - s) == n)
-		return true;
-	return s[n] == '\n' || s[n] == '\r' || s[n] == ' ' || s[n] == '\t';
-}
-
-static const char *fan_skip_ws(const char *p, const char *end)
-{
-	while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
-		p++;
-	return p;
-}
-
-/* Decimal in [0, max]. Stops before the running total can wrap. */
-static int fan_parse_dec(const char **pp, const char *end, int max, int *out)
-{
-	const char *p = *pp;
-	unsigned int v = 0;
-	bool any = false;
-
-	if (max < 0)
-		return -EINVAL;
-	while (p < end && *p >= '0' && *p <= '9') {
-		unsigned int d = *p - '0';
-
-		if (v > (unsigned int)max / 10 ||
-		    (v == (unsigned int)max / 10 && d > (unsigned int)max % 10))
-			return -EINVAL;
-		v = v * 10u + d;
-		any = true;
-		p++;
-	}
-	if (!any)
-		return -EINVAL;
-	*out = (int)v;
-	*pp = p;
-	return 0;
-}
-
-/*
- * 0–100 is a percent (100 and "max" are the measured hardware max).
- * A number above 100 is an RPM, stored as the matching percent.
- * Only bytes in [s, end) are examined.
- */
-static int fan_curve_parse_speed(const char **pp, const char *end,
-				 int learned, int *pct)
-{
-	const char *p = *pp;
-	int v;
-
-	if (fan_curve_span_is(p, end, "max")) {
-		*pct = 100;
-		*pp = p + 3;
-		return 0;
-	}
-
-	if (fan_parse_dec(&p, end, 20000, &v))
-		return -EINVAL;
-	if (v <= 100) {
-		*pct = v;
-		*pp = p;
-		return 0;
-	}
-	if (learned < 1000 || learned > 20000)
-		return -EINVAL;
-	/* Round so the stored percent maps back onto the requested RPM. */
-	v = (int)(((s64)v * 100 + learned / 2) / learned);
-	if (v < 1)
-		v = 1;
-	if (v > 100)
-		v = 100;
-	*pct = v;
-	*pp = p;
-	return 0;
-}
-
 static int fan_curve_learned_for(bool gpu)
 {
 	int learned = gpu ? fan_learned_gpu_max : fan_learned_cpu_max;
@@ -1848,39 +1765,6 @@ static int fan_curve_learned_for(bool gpu)
 	if (learned < 1000 || learned > 20000)
 		learned = fan_learned_cpu_max;
 	return learned;
-}
-
-/* Fills temps/pcts. Does not touch the live curves. */
-static int fan_curve_parse_points(const char *buf, size_t count, int learned,
-				  int *temps, int *pcts, int *out_n)
-{
-	const char *end, *p;
-	int npt = 0;
-
-	if (!buf || count > PAGE_SIZE)
-		return -EINVAL;
-	end = buf + count;
-	p = fan_skip_ws(buf, end);
-	while (npt < MAX_CURVE_POINTS) {
-		int t, pct;
-
-		p = fan_skip_ws(p, end);
-		if (p >= end)
-			break;
-		if (fan_parse_dec(&p, end, 120, &t) || p >= end || *p != ':')
-			return -EINVAL;
-		p++;
-		if (fan_curve_parse_speed(&p, end, learned, &pct))
-			return -EINVAL;
-		temps[npt] = t;
-		pcts[npt] = pct;
-		npt++;
-	}
-	p = fan_skip_ws(p, end);
-	if (p < end || npt < 2)
-		return -EINVAL;
-	*out_n = npt;
-	return 0;
 }
 
 static void fan_curve_commit(struct omen_curve *c, const int *temps,
@@ -2205,28 +2089,13 @@ static ssize_t power_limits_store(struct device *dev,
 				  struct device_attribute *attr,
 				  const char *buf, size_t count)
 {
-	char line[32];
-	char extra;
 	unsigned int pl1, pl2;
 	int ret;
 
 	if (!power_limits_supported)
 		return -ENODEV;
 
-	if (strscpy(line, buf, sizeof(line)) < 0)
-		return -EINVAL;
-	strim(line);
-
-	if (sysfs_streq(line, "default") || sysfs_streq(line, "0 0")) {
-		pl1 = HP_POWER_LIMIT_DEFAULT;
-		pl2 = HP_POWER_LIMIT_DEFAULT;
-	} else if (sscanf(line, "%3u %3u %c", &pl1, &pl2, &extra) != 2) {
-		return -EINVAL;
-	}
-
-	if (pl1 > 254 || pl2 > 254)
-		return -EINVAL;
-	if (pl2 < pl1)
+	if (fan_parse_power_limits(buf, HP_POWER_LIMIT_DEFAULT, &pl1, &pl2))
 		return -EINVAL;
 
 	mutex_lock(&fan_lock);
