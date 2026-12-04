@@ -14,7 +14,7 @@ mkdir -p "$OUT"
 # and some harnesses include <string.h> themselves before any project
 # header gets a chance to request it.
 CFLAGS=(-std=c11 -D_GNU_SOURCE -g -O1 -Wall -Wextra
-	-fsanitize=fuzzer,address,undefined
+	"-fsanitize=fuzzer,address,undefined"
 	-I "$ROOT/src/include")
 
 PARSERS=(

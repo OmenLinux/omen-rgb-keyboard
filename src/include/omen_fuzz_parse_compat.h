@@ -23,6 +23,7 @@
 
 #ifdef __KERNEL__
 
+#include <asm/page.h>
 #include <linux/ctype.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
