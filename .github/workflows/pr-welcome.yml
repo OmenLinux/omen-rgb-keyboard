@@ -1,0 +1,27 @@
+name: PR Welcome
+
+on:
+  pull_request_target:
+    types: [opened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  welcome:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comment on new PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: [
+                "Thanks for the PR.",
+                "",
+                "This project is maintained by a single person who also handles testing on physical OMEN hardware, so review may take some time. It hasn't been overlooked — it's in the queue."
+              ].join("\n")
+            })
