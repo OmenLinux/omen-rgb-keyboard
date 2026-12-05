@@ -24,6 +24,11 @@
  * built-in silent/normal/performance curves. Curve percent 0 means true
  * zero-RPM (WMI automatic), not the BIOS manual floor.
  *
+ * Some Victus-S ECs (e.g. board 8E35) take fan speed 0 as a literal 0 RPM
+ * instead of "automatic". On those boards the driver never sends 0: it hands
+ * the fans back to the EC by re-applying the thermal profile, and curve
+ * percent 0 maps to the lowest speed in the BIOS fan table.
+ *
  * Author: alessandromrc
  */
 
@@ -195,6 +200,8 @@ static u32 fan_max_rpm_save_gpu;
 static bool fan_max_rpm_save_pending;
 static u8 curve_last_cpu_spd, curve_last_gpu_spd;
 static bool curve_last_spd_valid;
+/* No CPU temperature could be read; the fans are left to the EC. */
+static bool curve_no_temp;
 static struct delayed_work fan_curve_work;
 #if IS_ENABLED(CONFIG_THERMAL)
 static struct thermal_zone_device *curve_tz;
@@ -227,8 +234,23 @@ static struct work_struct fan_persist_work;
 static struct omen_state_file fan_state_file;
 static struct omen_state_file fan_max_rpm_file;
 
+/*
+ * Boards whose EC treats Victus-S fan speed 0 as a literal 0 RPM rather
+ * than "automatic" (issue #27). Sending 0 there stops both fans.
+ */
+static const char * const fan_speed0_stops_boards[] = {
+	"8E35",	/* OMEN 16-ap0xxx */
+};
+
+static int fan_speed0_auto = -1;
+module_param(fan_speed0_auto, int, 0444);
+MODULE_PARM_DESC(fan_speed0_auto,
+	"Victus-S fan speed 0 means EC automatic: -1 = detect from board (default), 0 = no, release fans by re-applying the thermal profile, 1 = yes");
+
 static void fan_preset_curve_install(const char *name);
 static int fan_victus_wmi_speed_set(u8 cpu_spd);
+static bool fan_speed0_is_auto(void);
+static int fan_victus_release_to_ec(void);
 static int fan_temp_zone_bind_default(void);
 static void fan_curve_restore_ec(bool persist);
 static void fan_persist_save(void);
@@ -669,8 +691,7 @@ static void fan_curve_after_profile(const char *name)
 	if (release_to_ec) {
 		cancel_delayed_work_sync(&fan_curve_work);
 		mutex_lock(&fan_lock);
-		if (!max_fan_state && fan_iface == OMEN_FAN_IF_VICTUS_S)
-			fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
+		fan_victus_release_to_ec();
 		fan_curve_schedule_locked();
 		mutex_unlock(&fan_lock);
 	} else {
@@ -682,13 +703,11 @@ static void fan_curve_after_profile(const char *name)
 	fan_persist_save();
 }
 
-static int fan_thermal_profile_apply(const char *name, bool from_pp)
+/* Write the thermal mode byte for @name to the EC. */
+static int fan_wmi_profile_write(const char *name)
 {
 	u8 primary, fallback;
 	int ret;
-#if IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)
-	enum platform_profile_option pp;
-#endif
 
 	if (sysfs_streq(name, "performance")) {
 		if (fan_thermal_use_omen_v1() ||
@@ -717,6 +736,17 @@ static int fan_thermal_profile_apply(const char *name, bool from_pp)
 	ret = fan_wmi_performance_set(primary);
 	if (ret == HPWMI_RET_INVALID_PARAMETERS)
 		ret = fan_wmi_performance_set(fallback);
+	return ret;
+}
+
+static int fan_thermal_profile_apply(const char *name, bool from_pp)
+{
+	int ret;
+#if IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)
+	enum platform_profile_option pp;
+#endif
+
+	ret = fan_wmi_profile_write(name);
 	if (ret)
 		return ret;
 
@@ -866,7 +896,8 @@ static u8 fan_percent_to_speed(unsigned int pct, int learned, u8 tmin, u8 tmax)
 static u8 fan_spd_for_pct(int pct, int learned, u8 tmin, u8 tmax)
 {
 	if (pct <= 0)
-		return HP_FAN_SPEED_AUTOMATIC;
+		/* Where 0 is a literal stop, the floor is the table minimum. */
+		return fan_speed0_is_auto() ? HP_FAN_SPEED_AUTOMATIC : tmin;
 	if (pct >= 100)
 		return tmax;
 	return fan_percent_to_speed((unsigned int)pct, learned, tmin, tmax);
@@ -916,6 +947,51 @@ static int fan_victus_wmi_speed_set(u8 cpu_spd)
 	return fan_victus_wmi_speed_set_pair(cpu_spd, gpu_spd);
 }
 
+static bool fan_speed0_is_auto(void)
+{
+	const char *board;
+	int i;
+
+	if (fan_speed0_auto >= 0)
+		return fan_speed0_auto != 0;
+
+	board = dmi_get_system_info(DMI_BOARD_NAME);
+	if (!board)
+		return true;
+	for (i = 0; i < ARRAY_SIZE(fan_speed0_stops_boards); i++)
+		if (!strcmp(board, fan_speed0_stops_boards[i]))
+			return false;
+	return true;
+}
+
+/*
+ * Hand both Victus-S fans back to the EC. Where speed 0 means automatic,
+ * send it. Elsewhere 0 is a literal stop, so re-apply the current thermal
+ * profile instead, which takes the EC out of user-defined fan mode.
+ * Does nothing while the max-fan command owns the fans.
+ */
+static int fan_victus_release_to_ec(void)
+{
+	char name[THERMAL_NAME_SZ];
+	int ret;
+
+	if (fan_iface != OMEN_FAN_IF_VICTUS_S || max_fan_state)
+		return 0;
+
+	curve_last_spd_valid = false;
+	if (fan_speed0_is_auto())
+		return fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
+
+	strscpy(name, thermal_profile_name, sizeof(name));
+	if (!sysfs_streq(name, "performance") && !sysfs_streq(name, "silent"))
+		strscpy(name, "normal", sizeof(name));
+	ret = fan_wmi_profile_write(name);
+	if (ret)
+		pr_warn("returning fans to the EC via thermal profile %s failed: %d\n",
+			name, ret);
+	return ret ? -EIO : 0;
+}
+
 /*
  * Return control to the EC without discarding saved custom setpoints.
  * Do not call while holding fan_lock (cancels work that may take the lock).
@@ -929,8 +1005,7 @@ static void fan_curve_restore_ec(bool persist)
 	cancel_delayed_work_sync(&fan_curve_work);
 
 	mutex_lock(&fan_lock);
-	if (!max_fan_state && fan_iface == OMEN_FAN_IF_VICTUS_S)
-		fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
+	fan_victus_release_to_ec();
 	if (!cpu_curve.user_saved)
 		fan_preset_curve_install(thermal_profile_name);
 	fan_curve_schedule_locked();
@@ -1303,7 +1378,7 @@ static void fan_max_apply(bool enable, bool manual)
 		gpu_curve.last_pct = -1;
 		fan_curve_schedule_locked();
 	} else if (fan_iface == OMEN_FAN_IF_VICTUS_S) {
-		fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
+		fan_victus_release_to_ec();
 		fan_curve_schedule_locked();
 	}
 	mutex_unlock(&fan_lock);
@@ -1363,7 +1438,26 @@ static void fan_curve_work_fn(struct work_struct *work)
 #endif
 
 	ret = fan_temp_mc(&temp_mc);
-	cpu_temp = ret ? 50 : (int)(temp_mc / 1000);
+	if (ret) {
+		/* Without a temperature the curve would only be guessing.
+		 * Hand the fans to the EC and drop an automatic max-fan
+		 * request; the curve takes over again once a reading works.
+		 */
+		if (!curve_no_temp) {
+			pr_warn("no CPU temperature (%d); fans left to the EC until one can be read\n",
+				ret);
+			curve_no_temp = true;
+			fan_auto_max_update_locked(0);
+			fan_victus_release_to_ec();
+		}
+		goto out;
+	}
+	if (curve_no_temp) {
+		pr_info("CPU temperature available again; fan curve resumed\n");
+		curve_no_temp = false;
+		curve_last_spd_valid = false;
+	}
+	cpu_temp = (int)(temp_mc / 1000);
 	gpu_temp = cpu_temp;
 #if IS_ENABLED(CONFIG_THERMAL)
 	if (gpu_tz) {
@@ -1415,7 +1509,8 @@ static void fan_curve_work_fn(struct work_struct *work)
 			cpu_spd = fan_spd_for_pct(cpu_pct, fan_learned_cpu_max,
 						  fan_tbl_min, fan_tbl_max);
 		else
-			cpu_spd = HP_FAN_SPEED_AUTOMATIC;
+			cpu_spd = fan_spd_for_pct(0, fan_learned_cpu_max,
+						  fan_tbl_min, fan_tbl_max);
 
 		if (own_gpu) {
 			gpu_learned = fan_learned_gpu_max;
@@ -1448,6 +1543,7 @@ static void fan_curve_work_fn(struct work_struct *work)
 		}
 	}
 
+out:
 	run_again = fan_worker_needed_locked() ? 1 : 0;
 	mutex_unlock(&fan_lock);
 
@@ -1759,31 +1855,20 @@ static ssize_t max_fan_show(struct device *dev,
 	int ret;
 
 	mutex_lock(&fan_lock);
-	ret = hp_wmi_perform_query(HPWMI_GM_FAN_SPEED_MAX_GET, HPWMI_GAMING,
-				   &val, sizeof(val), sizeof(val));
-	if (!ret) {
-		int hw = val ? 1 : 0;
-
-		if (max_fan_known && hw != max_fan_state) {
-			int m = max_fan_state;
-
-			mutex_unlock(&fan_lock);
-			return sysfs_emit(buf, "%d\n", m);
-		}
-		max_fan_state = hw;
-		max_fan_known = true;
-		mutex_unlock(&fan_lock);
-		return sysfs_emit(buf, "%d\n", max_fan_state);
-	}
-
+	/* Once the driver has set max fan itself, its own state wins. Some
+	 * ECs keep reporting 1 after max was cleared; adopting that would
+	 * stop the curve worker from driving the fans.
+	 */
 	if (max_fan_known) {
 		int m = max_fan_state;
 
 		mutex_unlock(&fan_lock);
 		return sysfs_emit(buf, "%d\n", m);
 	}
+	ret = hp_wmi_perform_query(HPWMI_GM_FAN_SPEED_MAX_GET, HPWMI_GAMING,
+				   &val, sizeof(val), sizeof(val));
 	mutex_unlock(&fan_lock);
-	return sysfs_emit(buf, "0\n");
+	return sysfs_emit(buf, "%d\n", (!ret && val) ? 1 : 0);
 }
 
 static ssize_t max_fan_store(struct device *dev,
@@ -2483,8 +2568,17 @@ static int fan_learn_max_rpm(void)
 	}
 
 	en = 0;
-	hp_wmi_perform_query(HPWMI_GM_FAN_SPEED_MAX_SET, HPWMI_GAMING,
-			     &en, sizeof(en), 0);
+	ret = hp_wmi_perform_query(HPWMI_GM_FAN_SPEED_MAX_SET, HPWMI_GAMING,
+				   &en, sizeof(en), 0);
+	mutex_lock(&fan_lock);
+	if (!ret) {
+		/* max_fan_show() must not read the EC's stale max state back
+		 * into the driver after the probe.
+		 */
+		max_fan_state = 0;
+		max_fan_known = true;
+	}
+	mutex_unlock(&fan_lock);
 
 	if (best_cpu < 1000) {
 		pr_info("max fan tach read cpu %d gpu %d while boost was on; sampling after release\n",
@@ -2500,8 +2594,9 @@ static int fan_learn_max_rpm(void)
 		}
 	}
 
-	if (fan_iface == OMEN_FAN_IF_VICTUS_S)
-		fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
+	mutex_lock(&fan_lock);
+	fan_victus_release_to_ec();
+	mutex_unlock(&fan_lock);
 
 	if (best_cpu < 1000 || best_cpu > 20000) {
 		pr_info("max fan RPM probe got cpu %d gpu %d\n",
@@ -2619,8 +2714,21 @@ int omen_fan_setup(struct platform_device *pdev)
 	}
 #endif
 
-	if (fan_iface == OMEN_FAN_IF_VICTUS_S)
-		fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
+	if (fan_iface == OMEN_FAN_IF_VICTUS_S) {
+		int z = 0;
+
+		mutex_lock(&fan_lock);
+		if (!hp_wmi_perform_query(HPWMI_GM_FAN_SPEED_MAX_SET,
+					  HPWMI_GAMING, &z, sizeof(z), 0)) {
+			max_fan_state = 0;
+			max_fan_known = true;
+		}
+		fan_victus_release_to_ec();
+		mutex_unlock(&fan_lock);
+		pr_info("fan speed 0 is %s on this board\n",
+			fan_speed0_is_auto() ? "EC automatic" :
+			"a literal stop; releasing via thermal profile");
+	}
 
 	/*
 	 * Resolve the state paths here, in probe context: workqueue lookups
@@ -2725,11 +2833,10 @@ void omen_fan_cleanup(void)
 	cancel_delayed_work_sync(&fan_curve_work);
 
 	mutex_lock(&fan_lock);
-	if (fan_iface == OMEN_FAN_IF_VICTUS_S)
-		fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
 	hp_wmi_perform_query(HPWMI_GM_FAN_SPEED_MAX_SET, HPWMI_GAMING,
 			     &z, sizeof(z), 0);
 	max_fan_state = 0;
+	fan_victus_release_to_ec();
 	mutex_unlock(&fan_lock);
 
 	if (fan_pdev) {
@@ -2748,6 +2855,7 @@ void omen_fan_cleanup(void)
 	gpu_curve.user_saved = false;
 	gpu_curve.last_pct = -1;
 	curve_last_spd_valid = false;
+	curve_no_temp = false;
 	curve_tz_name[0] = '\0';
 	curve_tz_user = false;
 	k10_hwmon = -1;
