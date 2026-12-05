@@ -44,6 +44,7 @@
 #include <linux/sysfs.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
+#include <asm/processor.h>
 
 #if IS_ENABLED(CONFIG_THERMAL)
 #include <linux/thermal.h>
@@ -87,6 +88,10 @@ enum omen_fan_iface {
 #define FAN_STATE_VERSION_RPM	2
 #define FAN_STATE_VERSION_GPU	3
 #define FAN_TZ_NAME_SZ		64
+
+/* Scan bounds for finding the k10temp sensor under /sys/class/hwmon. */
+#define FAN_HWMON_MAX		64
+#define FAN_K10_MAX_CHANNEL	16
 
 /* OMEN / Victus EC / WMI profile bytes (mainline hp-wmi) */
 #define OMEN_V0_DEFAULT		0x00
@@ -196,6 +201,12 @@ static struct thermal_zone_device *curve_tz;
 static struct thermal_zone_device *gpu_tz;
 #endif
 static char curve_tz_name[FAN_TZ_NAME_SZ];
+/* Set once fan_temp_zone is written; that choice outranks k10temp. */
+static bool curve_tz_user;
+/* Cached k10temp location, guarded by fan_lock. -1 means not found yet. */
+static int k10_hwmon = -1;
+static int k10_channel;
+static const char *k10_label;
 static char gpu_tz_name[FAN_TZ_NAME_SZ];
 
 #define THERMAL_NAME_SZ 16
@@ -929,11 +940,99 @@ static void fan_curve_restore_ec(bool persist)
 		fan_persist_save();
 }
 
+static int fan_hwmon_attr_read(int idx, const char *attr, char *buf, size_t len)
+{
+	char path[64];
+	struct file *fp;
+	loff_t pos = 0;
+	ssize_t n;
+
+	snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/%s", idx, attr);
+	fp = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(fp))
+		return PTR_ERR(fp);
+	n = kernel_read(fp, buf, len - 1, &pos);
+	filp_close(fp, NULL);
+	if (n < 0)
+		return n;
+	buf[n] = '\0';
+	strim(buf);
+	return 0;
+}
+
+static bool fan_hwmon_is_k10temp(int idx)
+{
+	char buf[16];
+
+	return !fan_hwmon_attr_read(idx, "name", buf, sizeof(buf)) &&
+	       !strcmp(buf, "k10temp");
+}
+
+/*
+ * Find k10temp's Tctl, or Tdie when there is no Tctl. It is a hwmon device
+ * with no thermal zone, and hwmon numbers change between boots, so match on
+ * the name and label files. Caller holds fan_lock.
+ */
+static int fan_k10temp_find(void)
+{
+	char attr[16], buf[16];
+	int idx, ch, tdie;
+
+	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD)
+		return -ENODEV;
+	if (k10_hwmon >= 0 && fan_hwmon_is_k10temp(k10_hwmon))
+		return 0;
+
+	k10_hwmon = -1;
+	for (idx = 0; idx < FAN_HWMON_MAX; idx++) {
+		if (!fan_hwmon_is_k10temp(idx))
+			continue;
+
+		tdie = 0;
+		for (ch = 1; ch <= FAN_K10_MAX_CHANNEL; ch++) {
+			snprintf(attr, sizeof(attr), "temp%d_label", ch);
+			if (fan_hwmon_attr_read(idx, attr, buf, sizeof(buf)))
+				continue;
+			if (!strcmp(buf, "Tctl")) {
+				k10_hwmon = idx;
+				k10_channel = ch;
+				k10_label = "Tctl";
+				return 0;
+			}
+			if (!tdie && !strcmp(buf, "Tdie"))
+				tdie = ch;
+		}
+		if (tdie) {
+			k10_hwmon = idx;
+			k10_channel = tdie;
+			k10_label = "Tdie";
+			return 0;
+		}
+	}
+	return -ENODEV;
+}
+
+/* Caller holds fan_lock. */
+static int fan_k10temp_read_mc(long *temp_mc)
+{
+	char attr[16], buf[16];
+	int ret;
+
+	ret = fan_k10temp_find();
+	if (ret)
+		return ret;
+	snprintf(attr, sizeof(attr), "temp%d_input", k10_channel);
+	ret = fan_hwmon_attr_read(k10_hwmon, attr, buf, sizeof(buf));
+	if (ret)
+		return ret;
+	return kstrtol(buf, 10, temp_mc);
+}
+
 static int fan_temp_zone_bind_default(void)
 {
 #if IS_ENABLED(CONFIG_THERMAL)
 	static const char * const try_names[] = {
-		"x86_pkg_temp", "acpitz", "k10temp", "pch_cannonlake"
+		"x86_pkg_temp", "acpitz", "pch_cannonlake"
 	};
 	unsigned int i;
 	struct thermal_zone_device *tz;
@@ -964,6 +1063,10 @@ static int fan_temp_mc(long *temp_mc)
 #if IS_ENABLED(CONFIG_THERMAL)
 	struct thermal_zone_device *tz = curve_tz;
 	int t, ret;
+
+	/* AMD: prefer k10temp. Thermal zones are the fallback. */
+	if (!curve_tz_user && !fan_k10temp_read_mc(temp_mc))
+		return 0;
 
 	if (!tz)
 		return -ENODEV;
@@ -1903,6 +2006,12 @@ static ssize_t fan_temp_zone_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
 	mutex_lock(&fan_lock);
+	if (!curve_tz_user && !fan_k10temp_find()) {
+		const char *label = k10_label;
+
+		mutex_unlock(&fan_lock);
+		return sysfs_emit(buf, "k10temp:%s\n", label);
+	}
 	if (!curve_tz_name[0]) {
 		mutex_unlock(&fan_lock);
 		return sysfs_emit(buf, "(auto)\n");
@@ -1933,6 +2042,7 @@ static ssize_t fan_temp_zone_store(struct device *dev,
 		mutex_lock(&fan_lock);
 		strscpy(curve_tz_name, line, sizeof(curve_tz_name));
 		curve_tz = tz;
+		curve_tz_user = true;
 		mutex_unlock(&fan_lock);
 	}
 	return count;
@@ -2639,6 +2749,8 @@ void omen_fan_cleanup(void)
 	gpu_curve.last_pct = -1;
 	curve_last_spd_valid = false;
 	curve_tz_name[0] = '\0';
+	curve_tz_user = false;
+	k10_hwmon = -1;
 	gpu_tz_name[0] = '\0';
 #if IS_ENABLED(CONFIG_THERMAL)
 	curve_tz = NULL;
