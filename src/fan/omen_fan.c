@@ -200,6 +200,7 @@ static u32 fan_max_rpm_save_gpu;
 static bool fan_max_rpm_save_pending;
 static u8 curve_last_cpu_spd, curve_last_gpu_spd;
 static bool curve_last_spd_valid;
+static unsigned long curve_last_spd_at;
 /* No CPU temperature could be read; the fans are left to the EC. */
 static bool curve_no_temp;
 static struct delayed_work fan_curve_work;
@@ -1504,6 +1505,13 @@ static void fan_curve_work_fn(struct work_struct *work)
 	drive_cpu = drive_cpu && !max_fan_state;
 	drive_gpu = own_gpu && !max_fan_state;
 
+	/* The EC drops user-defined fan speeds 120 s after the last fan
+	 * command, so re-send them as the max-fan keepalive does.
+	 */
+	if (curve_last_spd_valid &&
+	    time_after(jiffies, curve_last_spd_at + FAN_KEEPALIVE_JIFFIES))
+		curve_last_spd_valid = false;
+
 	if (drive_cpu || drive_gpu) {
 		if (drive_cpu)
 			cpu_spd = fan_spd_for_pct(cpu_pct, fan_learned_cpu_max,
@@ -1528,6 +1536,7 @@ static void fan_curve_work_fn(struct work_struct *work)
 					curve_last_cpu_spd = cpu_spd;
 					curve_last_gpu_spd = gpu_spd;
 					curve_last_spd_valid = true;
+					curve_last_spd_at = jiffies;
 				}
 			}
 		} else if (!curve_last_spd_valid ||
@@ -1539,6 +1548,7 @@ static void fan_curve_work_fn(struct work_struct *work)
 				curve_last_cpu_spd = cpu_spd;
 				curve_last_gpu_spd = cpu_spd;
 				curve_last_spd_valid = true;
+				curve_last_spd_at = jiffies;
 			}
 		}
 	}
