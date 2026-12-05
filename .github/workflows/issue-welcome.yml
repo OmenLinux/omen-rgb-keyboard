@@ -1,0 +1,31 @@
+name: Issue Welcome
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  welcome:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Comment on new issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: [
+                "Thanks for opening an issue! To help track this down, could you include:",
+                "",
+                "- **Kernel version** (`uname -r`)",
+                "- **Exact hardware model** (OMEN/Victus model and board, if known)",
+                "- **Relevant `dmesg` output** (e.g. `dmesg | grep -i omen`)",
+                "",
+                "This project has a single maintainer who also does all the hardware testing, so having these details up front speeds things up. Thanks!"
+              ].join("\n")
+            })

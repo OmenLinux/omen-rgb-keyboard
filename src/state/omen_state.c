@@ -9,9 +9,11 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/cred.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
 #include <linux/mutex.h>
+#include <linux/namei.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
@@ -24,14 +26,104 @@ static struct animation_state anim_persist_pending;
 static bool anim_persist_pending_valid;
 static struct work_struct anim_persist_work;
 static bool anim_persist_inited;
+static struct omen_state_file anim_state_file;
+
+/* Serialise lazy path resolution and release of the cached state files. */
+static DEFINE_MUTEX(omen_state_file_lock);
+
+int omen_state_file_get(struct omen_state_file *file, const char *path)
+{
+	struct file *fp;
+	int ret;
+
+	mutex_lock(&omen_state_file_lock);
+	if (file->valid) {
+		mutex_unlock(&omen_state_file_lock);
+		return 0;
+	}
+
+	ret = kern_path(path, 0, &file->path);
+	if (ret == -ENOENT) {
+		/*
+		 * The file is created on first use. Do it here, in process
+		 * context, so the workqueue only ever has to reopen an
+		 * existing dentry.
+		 */
+		fp = filp_open(path, O_WRONLY | O_CREAT, 0664);
+		if (IS_ERR(fp)) {
+			mutex_unlock(&omen_state_file_lock);
+			return PTR_ERR(fp);
+		}
+		file->path = fp->f_path;
+		path_get(&file->path);
+		filp_close(fp, NULL);
+		ret = 0;
+	}
+	if (!ret)
+		file->valid = true;
+	mutex_unlock(&omen_state_file_lock);
+
+	return ret;
+}
+
+struct file *omen_state_file_open(const struct omen_state_file *file, int flags)
+{
+	if (!file->valid)
+		return ERR_PTR(-ENOENT);
+
+	/*
+	 * dentry_open() does no path resolution, so it works from a worker
+	 * that cannot look up /var/lib itself. Pass the current (kernel
+	 * worker) creds to keep the SELinux behaviour filp_open() relied on.
+	 */
+	return dentry_open(&file->path, flags, current_cred());
+}
+
+void omen_state_file_put(struct omen_state_file *file)
+{
+	mutex_lock(&omen_state_file_lock);
+	if (file->valid) {
+		path_put(&file->path);
+		file->valid = false;
+	}
+	mutex_unlock(&omen_state_file_lock);
+}
+
+ssize_t omen_state_file_write(struct omen_state_file *file, const void *buf,
+			      size_t len)
+{
+	struct file *fp;
+	loff_t pos = 0;
+	ssize_t written;
+	int err, trunc_err;
+
+	fp = omen_state_file_open(file, O_WRONLY | O_TRUNC);
+	if (IS_ERR(fp))
+		return PTR_ERR(fp);
+
+	written = kernel_write(fp, buf, len, &pos);
+
+	/*
+	 * dentry_open() does not run the O_TRUNC handling path_openat() does,
+	 * so trim a file left longer by an older, bigger struct ourselves.
+	 */
+	trunc_err = written == (ssize_t)len ? vfs_truncate(&fp->f_path, len) : 0;
+	err = filp_close(fp, NULL);
+
+	if (written != (ssize_t)len)
+		return written;
+	if (err)
+		return err;
+	if (trunc_err && trunc_err != -EINVAL)
+		pr_debug("state file truncate failed: %d\n", trunc_err);
+
+	return written;
+}
 
 static void save_animation_state_work(struct work_struct *work)
 {
 	struct animation_state state;
-	struct file *fp;
-	loff_t pos = 0;
 	ssize_t written;
-	int err;
 
 	mutex_lock(&anim_persist_mutex);
 	if (!anim_persist_pending_valid) {
@@ -44,23 +136,19 @@ static void save_animation_state_work(struct work_struct *work)
 
 	/*
 	 * Runs in kworker context (kernel creds). Sysfs callers cannot write
-	 * the root-owned state file directly (EACCES).
+	 * the root-owned state file directly (EACCES). The path itself was
+	 * resolved in process context; see omen_state_file.
 	 */
-	fp = filp_open(STATE_FILE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (IS_ERR(fp)) {
-		pr_warn("Failed to save animation state: %ld\n", PTR_ERR(fp));
+	written = omen_state_file_write(&anim_state_file, &state, sizeof(state));
+	if (written == -ENOENT)
+		return;	/* already warned when the path could not be resolved */
+	if (written < 0) {
+		pr_warn("Failed to save animation state: %zd\n", written);
 		return;
 	}
-
-	written = kernel_write(fp, &state, sizeof(state), &pos);
-	err = filp_close(fp, NULL);
 	if (written != sizeof(state)) {
 		pr_warn("Failed to save animation state: write returned %zd of %zu bytes\n",
 			written, sizeof(state));
-		return;
-	}
-	if (err) {
-		pr_warn("Failed to save animation state: close returned %d\n", err);
 		return;
 	}
 	pr_info("Animation state saved\n");
@@ -72,6 +160,16 @@ void save_animation_state(void)
 		INIT_WORK(&anim_persist_work, save_animation_state_work);
 		anim_persist_inited = true;
 	}
+
+	/*
+	 * Callers (sysfs stores, LED core, resume) are in process context,
+	 * where the absolute /var/lib path resolves. The workqueue only
+	 * reopens the cached path.
+	 */
+	if (!anim_state_file.valid &&
+	    omen_state_file_get(&anim_state_file, STATE_FILE_PATH))
+		pr_warn_once("Cannot resolve %s; state will not persist\n",
+			     STATE_FILE_PATH);
 
 	mutex_lock(&anim_persist_mutex);
 	anim_persist_pending.mode = current_animation;
@@ -99,7 +197,7 @@ void flush_animation_state(void)
 
 struct omen_read_work {
 	struct work_struct work;
-	const char *path;
+	struct path path;
 	void *buf;
 	size_t len;
 	ssize_t ret;
@@ -111,7 +209,7 @@ static void omen_read_file_work(struct work_struct *work)
 	struct file *fp;
 	loff_t pos = 0;
 
-	fp = filp_open(rw->path, O_RDONLY, 0);
+	fp = dentry_open(&rw->path, O_RDONLY, current_cred());
 	if (IS_ERR(fp)) {
 		rw->ret = PTR_ERR(fp);
 		return;
@@ -122,7 +220,16 @@ static void omen_read_file_work(struct work_struct *work)
 
 ssize_t omen_read_state_file(const char *path, void *buf, size_t len)
 {
-	struct omen_read_work rw = { .path = path, .buf = buf, .len = len };
+	struct omen_read_work rw = { .buf = buf, .len = len };
+	int ret;
+
+	/*
+	 * Resolve before entering the worker: workqueue lookups of absolute
+	 * /var/lib paths have been observed to fail with -ENOENT.
+	 */
+	ret = kern_path(path, 0, &rw.path);
+	if (ret)
+		return ret;
 
 	/*
 	 * Read in kworker context (kernel creds), like the save path. Module
@@ -134,8 +241,14 @@ ssize_t omen_read_state_file(const char *path, void *buf, size_t len)
 	schedule_work(&rw.work);
 	flush_work(&rw.work);
 	destroy_work_on_stack(&rw.work);
+	path_put(&rw.path);
 
 	return rw.ret;
+}
+
+void omen_state_cleanup(void)
+{
+	omen_state_file_put(&anim_state_file);
 }
 
 void load_animation_state(void)

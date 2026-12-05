@@ -1,0 +1,45 @@
+name: Fuzz
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz parsers (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [fan_curve, power_limits, zones_rgb, gradient_config]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Build fuzz harnesses
+        run: ./fuzz/build.sh
+
+      - name: Run libFuzzer (${{ matrix.target }}, 60s)
+        run: |
+          mkdir -p /tmp/fuzz-findings /tmp/fuzz-corpus
+          ./fuzz/bin/fuzz_${{ matrix.target }} \
+            -max_total_time=60 -rss_limit_mb=2048 \
+            -artifact_prefix=/tmp/fuzz-findings/ \
+            /tmp/fuzz-corpus "fuzz/corpus/${{ matrix.target }}"
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: /tmp/fuzz-findings/

@@ -12,8 +12,11 @@ ccflags-y := -I$(src)/include
 omen_rgb_keyboard-y := \
 	wmi/omen_wmi.o \
 	fan/omen_fan.o \
+	fan/omen_fan_parse.o \
 	zones/omen_zones.o \
+	zones/omen_zones_parse.o \
 	animations/omen_animations.o \
+	animations/omen_animations_parse.o \
 	state/omen_state.o \
 	core/omen_rgb_keyboard_main.o
 

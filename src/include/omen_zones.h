@@ -16,14 +16,7 @@
 #include <linux/platform_device.h>
 
 #include "omen_wmi.h"
-
-#define ZONE_COUNT 4
-
-struct color_platform {
-	u8 blue;
-	u8 green;
-	u8 red;
-} __packed;
+#include "omen_zones_parse.h"
 
 struct platform_zone {
 	u8 offset; /* position in returned buffer */

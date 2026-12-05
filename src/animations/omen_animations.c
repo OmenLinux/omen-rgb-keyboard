@@ -621,94 +621,11 @@ static ssize_t gradient_config_set(struct device *dev, struct device_attribute *
 				   const char *buf, size_t count)
 {
 	struct gradient_config new_cfg;
-	char local_buf[512];
-	char *group_str, *groups_ptr;
-	int g = 0;
+	int ret;
 
-	if (count == 0)
-		return -EINVAL;
-
-	memset(&new_cfg, 0, sizeof(new_cfg));
-
-	if (count >= sizeof(local_buf))
-		return -EINVAL;
-
-	strscpy(local_buf, buf, count + 1);
-
-	/* Strip trailing newline */
-	if (local_buf[count - 1] == '\n')
-		local_buf[count - 1] = '\0';
-
-	groups_ptr = local_buf;
-
-	/* Parse groups separated by ';' */
-	while ((group_str = strsep(&groups_ptr, ";")) != NULL) {
-		char *zones_str, *colors_str, *token;
-		char *zones_ptr, *colors_ptr;
-		struct gradient_group *grp;
-
-		if (*group_str == '\0')
-			continue;
-
-		if (g >= GRADIENT_MAX_GROUPS)
-			return -EINVAL;
-
-		grp = &new_cfg.groups[g];
-
-		/* Split on ':' to get zones and colors */
-		zones_str = strsep(&group_str, ":");
-		colors_str = group_str;
-
-		if (!zones_str || !colors_str || *colors_str == '\0')
-			return -EINVAL;
-
-		/* Parse zone numbers */
-		zones_ptr = zones_str;
-		grp->zone_mask = 0;
-		while ((token = strsep(&zones_ptr, ",")) != NULL) {
-			unsigned long zone_num;
-
-			if (kstrtoul(token, 10, &zone_num))
-				return -EINVAL;
-			if (zone_num >= ZONE_COUNT)
-				return -EINVAL;
-
-			grp->zone_mask |= (1 << zone_num);
-		}
-
-		if (grp->zone_mask == 0)
-			return -EINVAL;
-
-		/* Parse hex colors */
-		colors_ptr = colors_str;
-		grp->color_count = 0;
-		while ((token = strsep(&colors_ptr, ",")) != NULL) {
-			unsigned long rgb;
-
-			if (grp->color_count >= GRADIENT_MAX_COLORS)
-				return -EINVAL;
-
-			if (kstrtoul(token, 16, &rgb))
-				return -EINVAL;
-			if (rgb > 0xFFFFFF)
-				return -EINVAL;
-
-			grp->colors[grp->color_count].red = (rgb >> 16) & 0xFF;
-			grp->colors[grp->color_count].green = (rgb >> 8) & 0xFF;
-			grp->colors[grp->color_count].blue = rgb & 0xFF;
-			grp->color_count++;
-		}
-
-		if (grp->color_count == 0)
-			return -EINVAL;
-
-		g++;
-	}
-
-	new_cfg.group_count = g;
-
-	if (new_cfg.group_count == 0)
-		return -EINVAL;
+	ret = omen_parse_gradient_config(buf, count, &new_cfg);
+	if (ret)
+		return ret;
 
 	/* Apply new config under lock */
 	mutex_lock(&gradient_cfg_mutex);

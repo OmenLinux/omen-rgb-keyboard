@@ -19,6 +19,10 @@
 #include <linux/workqueue.h>
 #include <linux/namei.h>
 #include <linux/fs.h>
+#include <linux/mutex.h>
+#include <linux/pm_runtime.h>
+#include <linux/suspend.h>
+#include <linux/version.h>
 #include <sound/core.h>
 #include <sound/hda_codec.h>
 #include <sound/hwdep.h>
@@ -41,8 +45,14 @@ MODULE_PARM_DESC(mute_led,
 #define OMEN_HDA_VERB_SET_COEF 0x500   /* Set coefficient */
 #define OMEN_HDA_VERB_SET_PROC 0x400   /* Set processing state */
 #define OMEN_HDA_COEF_INDEX    0x0B    /* Coefficient index for LED */
+#define OMEN_HDA_VERB_GET_PROC 0xC00   /* Get processing coefficient */
 #define OMEN_HDA_LED_ON_VALUE  0x7778  /* Value to turn LED on */
 #define OMEN_HDA_LED_OFF_VALUE 0x7774  /* Value to turn LED off */
+/*
+ * Only bits 3:2 of the coefficient drive the LED (same as the in-tree
+ * alc245 coefbit fixup); the rest belongs to the Realtek driver.
+ */
+#define OMEN_HDA_LED_MASK      0x000C
 
 /* Default card and codec address (hwC1D0 = card 1, device/codec 0) */
 #define DEFAULT_HDA_CARD       1
@@ -57,6 +67,22 @@ static struct delayed_work codec_retry_work;
 static int codec_retry_count = 0;
 #define MAX_CODEC_RETRIES 20
 #define CODEC_RETRY_DELAY_MS 5000  /* 5 seconds */
+
+/*
+ * The codec forgets the LED coefficient when it runtime-suspends (the
+ * snd_hda_intel power_save default) and the Realtek driver re-initialises
+ * it on resume, which can leave the LED lit. This happens whenever nobody
+ * is writing mute_state, e.g. at the display manager before the user's
+ * mute monitor starts. Watch for codec suspend/resume cycles and put the
+ * LED back to the state we want once the codec is awake again.
+ */
+static DEFINE_MUTEX(led_lock);          /* omen_codec, led_desired, resync */
+static bool led_desired;                /* LED state we want on the codec */
+static bool led_resync_needed;
+static u64 led_last_suspended_time;
+static struct delayed_work led_resync_work;
+static bool led_pm_notifier_registered;
+#define LED_RESYNC_INTERVAL_MS 1000
 
 /**
  * kernel_mute_led_exists - Check whether the kernel already drives the LED
@@ -244,40 +270,170 @@ static struct hda_codec *find_suitable_hda_codec(void)
 }
 
 /**
- * omen_hda_led_set_internal - Internal function to set LED state
+ * omen_hda_led_write_coef - Write the LED bits of the coefficient
  * @on: true to turn LED on, false to turn it off
+ *
+ * The codec must be powered and led_lock held. Only bits 3:2 of the
+ * coefficient are changed so the Realtek driver's other settings survive.
  *
  * Returns: 0 on success, negative error code on failure
  */
-static int omen_hda_led_set_internal(bool on)
+static int omen_hda_led_write_coef(bool on)
 {
+	unsigned int cur, val;
 	int ret;
-	unsigned int led_value;
 
-	if (!omen_codec) {
-		pr_err("HDA codec not initialized\n");
-		return -ENODEV;
-	}
-
-	/* First command: Set coefficient index */
 	ret = snd_hda_codec_write(omen_codec, OMEN_HDA_CODEC_NID, 0,
 				  OMEN_HDA_VERB_SET_COEF, OMEN_HDA_COEF_INDEX);
 	if (ret < 0) {
 		pr_err("Failed to set coefficient index: %d\n", ret);
 		return ret;
 	}
+	cur = snd_hda_codec_read(omen_codec, OMEN_HDA_CODEC_NID, 0,
+				 OMEN_HDA_VERB_GET_PROC, 0);
 
-	/* Second command: Set LED state */
-	led_value = on ? OMEN_HDA_LED_ON_VALUE : OMEN_HDA_LED_OFF_VALUE;
+	if (cur > 0xffff) {
+		/* Read failed; fall back to the known full values. */
+		val = on ? OMEN_HDA_LED_ON_VALUE : OMEN_HDA_LED_OFF_VALUE;
+	} else {
+		val = (cur & ~OMEN_HDA_LED_MASK) |
+		      ((on ? OMEN_HDA_LED_ON_VALUE : OMEN_HDA_LED_OFF_VALUE) &
+		       OMEN_HDA_LED_MASK);
+		if (val == cur)
+			return 0;
+	}
+
 	ret = snd_hda_codec_write(omen_codec, OMEN_HDA_CODEC_NID, 0,
-				  OMEN_HDA_VERB_SET_PROC, led_value);
+				  OMEN_HDA_VERB_SET_COEF, OMEN_HDA_COEF_INDEX);
+	if (ret >= 0)
+		ret = snd_hda_codec_write(omen_codec, OMEN_HDA_CODEC_NID, 0,
+					  OMEN_HDA_VERB_SET_PROC, val);
 	if (ret < 0) {
 		pr_err("Failed to set LED state: %d\n", ret);
 		return ret;
 	}
+	return 0;
+}
 
+/**
+ * omen_hda_led_set_internal - Internal function to set LED state
+ * @on: true to turn LED on, false to turn it off
+ *
+ * Records @on as the wanted state and writes it, waking the codec if it
+ * is runtime-suspended so the write is not lost. Caller holds led_lock.
+ *
+ * Returns: 0 on success, negative error code on failure
+ */
+static int omen_hda_led_set_internal(bool on)
+{
+	int ret;
+
+	lockdep_assert_held(&led_lock);
+
+	led_desired = on;
+
+	if (!omen_codec) {
+		pr_err("HDA codec not initialized\n");
+		return -ENODEV;
+	}
+
+	snd_hda_power_up_pm(omen_codec);
+	ret = omen_hda_led_write_coef(on);
+	snd_hda_power_down_pm(omen_codec);
+	if (ret < 0)
+		return ret;
+
+	led_resync_needed = false;
 	pr_info("Mute LED turned %s\n", on ? "ON" : "OFF");
 	return 0;
+}
+
+static int omen_codec_get_if_active(struct device *dev)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+	return pm_runtime_get_if_active(dev);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+	return pm_runtime_get_if_active(dev, true);
+#else
+	return pm_runtime_get_if_in_use(dev);
+#endif
+}
+
+/**
+ * led_resync_work_handler - Restore the LED after the codec power-cycled
+ *
+ * Runs as deferrable work, so it never wakes an idle CPU, and it never
+ * wakes the codec: it only notices that the codec has been suspended since
+ * the last look and, once the codec is active again, rewrites the LED bits.
+ * In steady state it sends no verbs at all.
+ */
+static void led_resync_work_handler(struct work_struct *work)
+{
+	struct device *dev;
+	u64 suspended;
+	int active;
+
+	mutex_lock(&led_lock);
+	if (!hda_led_initialized || !omen_codec)
+		goto out;
+
+	dev = &omen_codec->core.dev;
+	suspended = pm_runtime_suspended_time(dev);
+	if (suspended != led_last_suspended_time) {
+		led_last_suspended_time = suspended;
+		led_resync_needed = true;
+	}
+	if (!led_resync_needed)
+		goto out;
+
+	active = omen_codec_get_if_active(dev);
+	if (active == 0)
+		goto out;	/* still suspended: retry next tick */
+
+	if (omen_hda_led_write_coef(led_desired) == 0) {
+		led_resync_needed = false;
+		pr_debug("Mute LED restored to %s after codec power cycle\n",
+			 led_desired ? "ON" : "OFF");
+	}
+	if (active > 0) {
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
+	}
+out:
+	if (hda_led_initialized)
+		queue_delayed_work(system_power_efficient_wq, &led_resync_work,
+				   msecs_to_jiffies(LED_RESYNC_INTERVAL_MS));
+	mutex_unlock(&led_lock);
+}
+
+/* System resume re-inits the codec too; resync without waiting a tick. */
+static int omen_hda_led_pm_notify(struct notifier_block *nb,
+				  unsigned long action, void *data)
+{
+	if (action == PM_POST_SUSPEND || action == PM_POST_HIBERNATION ||
+	    action == PM_POST_RESTORE) {
+		mutex_lock(&led_lock);
+		led_resync_needed = true;
+		if (hda_led_initialized)
+			mod_delayed_work(system_power_efficient_wq,
+					 &led_resync_work, 0);
+		mutex_unlock(&led_lock);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block omen_hda_led_pm_nb = {
+	.notifier_call = omen_hda_led_pm_notify,
+};
+
+/* Start watching the codec once it has been found. Caller holds led_lock. */
+static void omen_hda_led_codec_ready(void)
+{
+	led_last_suspended_time =
+		pm_runtime_suspended_time(&omen_codec->core.dev);
+	omen_hda_led_set_internal(use_external_mute ? external_mute_state : false);
+	queue_delayed_work(system_power_efficient_wq, &led_resync_work,
+			   msecs_to_jiffies(LED_RESYNC_INTERVAL_MS));
 }
 
 /**
@@ -297,7 +453,9 @@ int omen_hda_led_set(bool on)
 	if (!hda_led_initialized)
 		return -ENODEV;
 
+	mutex_lock(&led_lock);
 	ret = omen_hda_led_set_internal(on);
+	mutex_unlock(&led_lock);
 	if (ret == 0) {
 		pr_debug("Mute LED turned %s (manual override)\n", on ? "on" : "off");
 	}
@@ -314,26 +472,27 @@ int omen_hda_led_set(bool on)
  */
 static void codec_retry_work_handler(struct work_struct *work)
 {
+	struct hda_codec *codec;
+
 	codec_retry_count++;
 
 	pr_debug("Retry attempt %d/%d: searching for HDA codec\n",
 		 codec_retry_count, MAX_CODEC_RETRIES);
 
 	/* Try to find a suitable audio codec (Realtek, etc.) */
-	omen_codec = find_suitable_hda_codec();
+	codec = find_suitable_hda_codec();
 
-	if (omen_codec) {
+	if (codec) {
 		pr_info("HDA codec found on retry attempt %d\n", codec_retry_count);
 		pr_info("HDA LED control initialized successfully (after retry)\n");
 		pr_info("Mute LED will be controlled via userspace daemon (PipeWire/Bluetooth)\n");
 		
 		/* Sync LED: honor mute_state already written before codec was ready */
-		if (led_auto_control && omen_codec) {
-			if (use_external_mute)
-				omen_hda_led_set_internal(external_mute_state);
-			else
-				omen_hda_led_set_internal(false);
-		}
+		mutex_lock(&led_lock);
+		omen_codec = codec;
+		if (led_auto_control)
+			omen_hda_led_codec_ready();
+		mutex_unlock(&led_lock);
 		
 		codec_retry_count = 0; /* Reset counter */
 		return;
@@ -377,10 +536,16 @@ int omen_hda_led_init(void)
 
 	hda_led_initialized = true;
 
-	/* omen_hda_led_cleanup() cancels this unconditionally */
+	/* omen_hda_led_cleanup() cancels these unconditionally */
 	INIT_DELAYED_WORK(&codec_retry_work, codec_retry_work_handler);
+	INIT_DEFERRABLE_WORK(&led_resync_work, led_resync_work_handler);
 
+	if (!register_pm_notifier(&omen_hda_led_pm_nb))
+		led_pm_notifier_registered = true;
+
+	mutex_lock(&led_lock);
 	omen_codec = find_suitable_hda_codec();
+	mutex_unlock(&led_lock);
 
 	if (!omen_codec) {
 		pr_info("Codec not found on default card %d yet, will scan again asynchronously\n",
@@ -400,13 +565,11 @@ int omen_hda_led_init(void)
 	pr_info("HDA LED control initialized successfully\n");
 	pr_info("Mute LED will be controlled via userspace daemon (PipeWire/Bluetooth)\n");
 	
-	if (led_auto_control && omen_codec) {
-		if (use_external_mute)
-			omen_hda_led_set_internal(external_mute_state);
-		else
-			omen_hda_led_set_internal(false);
-	}
-	
+	mutex_lock(&led_lock);
+	if (led_auto_control)
+		omen_hda_led_codec_ready();
+	mutex_unlock(&led_lock);
+
 	return 0;
 }
 
@@ -420,15 +583,23 @@ void omen_hda_led_cleanup(void)
 	if (!hda_led_initialized)
 		return;
 
-	hda_led_initialized = false;
+	if (led_pm_notifier_registered) {
+		unregister_pm_notifier(&omen_hda_led_pm_nb);
+		led_pm_notifier_registered = false;
+	}
 
+	mutex_lock(&led_lock);
+	hda_led_initialized = false;
 	/* Disable auto control */
 	led_auto_control = false;
-	
+	mutex_unlock(&led_lock);
+
 	cancel_delayed_work_sync(&codec_retry_work);
+	cancel_delayed_work_sync(&led_resync_work);
 	codec_retry_count = 0;
-	
+
 	/* Turn off LED before releasing the card reference held at discovery. */
+	mutex_lock(&led_lock);
 	if (omen_codec) {
 		omen_hda_led_set_internal(false);
 		if (omen_codec->card)
@@ -436,6 +607,7 @@ void omen_hda_led_cleanup(void)
 		omen_codec = NULL;
 		pr_info("HDA LED control cleaned up\n");
 	}
+	mutex_unlock(&led_lock);
 }
 
 /**
@@ -455,13 +627,18 @@ int omen_hda_led_set_mute_state(bool muted)
 	if (!hda_led_initialized)
 		return -ENODEV;
 
+	mutex_lock(&led_lock);
 	external_mute_state = muted;
 	use_external_mute = true;
 
-	if (!led_auto_control)
+	if (!led_auto_control) {
+		mutex_unlock(&led_lock);
 		return -EIO;
+	}
 	if (!omen_codec) {
 		/* State is kept for when codec appears (retry worker or next boot). */
+		led_desired = muted;
+		mutex_unlock(&led_lock);
 		pr_debug("Mute LED: %s queued (HDA codec not ready yet)\n",
 			 muted ? "ON" : "OFF");
 		return 0;
@@ -469,6 +646,7 @@ int omen_hda_led_set_mute_state(bool muted)
 
 	pr_info("Setting mute LED to %s (from userspace)\n", muted ? "ON" : "OFF");
 	ret = omen_hda_led_set_internal(muted);
+	mutex_unlock(&led_lock);
 	if (ret < 0)
 		pr_warn("HDA mute LED update failed: %d\n", ret);
 	return ret;

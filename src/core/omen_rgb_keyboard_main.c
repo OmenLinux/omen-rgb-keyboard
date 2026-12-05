@@ -112,16 +112,45 @@ static int __init hp_wmi_bios_setup(struct platform_device *device)
  * Fn-F4 is handled by the EC firmware, so the bit is the only record of what
  * the user chose, and it is gone by the time the machine wakes up.
  */
+static bool suspend_in_progress;
+
 static int omen_rgb_suspend(struct device *dev)
 {
 	omen_capture_lighting();
+	suspend_in_progress = true;
 	return 0;
 }
 
 static int omen_rgb_resume(struct device *dev)
 {
 	pr_info("Restoring keyboard lighting after system resume\n");
+	suspend_in_progress = false;
 	omen_restore_lighting();
+	return 0;
+}
+
+/*
+ * A sleep attempt that never enters S3 returns through .freeze/.thaw pair
+ * without .suspend/.resume: the EC has already dropped the lighting bit and
+ * the zone colours, and nothing restored them, which left the keyboard dark
+ * until the next full cycle. Thaw runs only after a freeze that got far
+ * enough for the EC to be touched, so restoring unconditionally there is
+ * safe. The flag keeps a resume that follows a completed sleep from
+ * re-capturing, or the resume-time read would record the EC's reset "off".
+ */
+static int omen_rgb_freeze(struct device *dev)
+{
+	omen_capture_lighting();
+	return 0;
+}
+
+static int omen_rgb_thaw(struct device *dev)
+{
+	if (suspend_in_progress) {
+		pr_info("Sleep aborted before S3, restoring keyboard lighting\n");
+		suspend_in_progress = false;
+		omen_restore_lighting();
+	}
 	return 0;
 }
 
@@ -130,6 +159,8 @@ static const struct dev_pm_ops omen_rgb_pm_ops = {
 	.poweroff = omen_rgb_suspend,
 	.resume = omen_rgb_resume,
 	.restore = omen_rgb_resume,
+	.freeze = omen_rgb_freeze,
+	.thaw = omen_rgb_thaw,
 };
 
 static struct platform_driver hp_wmi_driver = {
@@ -186,6 +217,7 @@ static void __exit hp_wmi_exit(void)
 	/* Stop animations and cleanup */
 	animation_cleanup();
 	flush_animation_state();
+	omen_state_cleanup();
 
 	omen_fan_cleanup();
 

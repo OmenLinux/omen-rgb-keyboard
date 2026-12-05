@@ -52,9 +52,12 @@ mkdir -p /var/lib/omen-rgb-keyboard
 if getent group input >/dev/null 2>&1; then
   chgrp input /var/lib/omen-rgb-keyboard || true
   chmod 2775 /var/lib/omen-rgb-keyboard
-  touch /var/lib/omen-rgb-keyboard/state /var/lib/omen-rgb-keyboard/fan_state
-  chgrp input /var/lib/omen-rgb-keyboard/state /var/lib/omen-rgb-keyboard/fan_state || true
-  chmod 664 /var/lib/omen-rgb-keyboard/state /var/lib/omen-rgb-keyboard/fan_state
+  touch /var/lib/omen-rgb-keyboard/state /var/lib/omen-rgb-keyboard/fan_state \
+    /var/lib/omen-rgb-keyboard/max_rpm
+  chgrp input /var/lib/omen-rgb-keyboard/state /var/lib/omen-rgb-keyboard/fan_state \
+    /var/lib/omen-rgb-keyboard/max_rpm || true
+  chmod 664 /var/lib/omen-rgb-keyboard/state /var/lib/omen-rgb-keyboard/fan_state \
+    /var/lib/omen-rgb-keyboard/max_rpm
 else
   chmod 755 /var/lib/omen-rgb-keyboard
 fi

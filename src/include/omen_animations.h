@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 
 #include "omen_zones.h"
+#include "omen_animations_parse.h"
 
 /* Animation system constants */
 #define ANIMATION_TIMER_INTERVAL_MS 50
@@ -49,21 +50,6 @@ enum animation_mode {
 
 /* Steps in one full turn of the wheel: 6 sectors of 256 */
 #define SPECTRUM_WHEEL_STEPS 1536
-
-/* Gradient animation constants */
-#define GRADIENT_MAX_COLORS 16
-#define GRADIENT_MAX_GROUPS 4
-
-struct gradient_group {
-	u8 zone_mask;
-	u8 color_count;
-	struct color_platform colors[GRADIENT_MAX_COLORS];
-};
-
-struct gradient_config {
-	u8 group_count;
-	struct gradient_group groups[GRADIENT_MAX_GROUPS];
-};
 
 /* External animation state */
 extern enum animation_mode current_animation;

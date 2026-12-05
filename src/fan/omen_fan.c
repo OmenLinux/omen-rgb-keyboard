@@ -54,6 +54,8 @@
 #include <linux/platform_profile.h>
 #endif
 
+#include "omen_fan_parse.h"
+
 #include "omen_fan.h"
 #include "omen_state.h"
 #include "omen_wmi.h"
@@ -77,7 +79,6 @@ enum omen_fan_iface {
 #define ACPI_AC_CLASS "ac_adapter"
 #endif
 
-#define MAX_CURVE_POINTS	8
 #define FAN_CURVE_HYST_C	3
 
 #define FAN_STATE_PATH		"/var/lib/omen-rgb-keyboard/fan_state"
@@ -223,6 +224,8 @@ static bool fan_persist_ready;
 static struct omen_fan_persist fan_persist_pending;
 static bool fan_persist_pending_valid;
 static struct work_struct fan_persist_work;
+static struct omen_state_file fan_state_file;
+static struct omen_state_file fan_max_rpm_file;
 
 static void fan_preset_curve_install(const char *name);
 static int fan_victus_wmi_speed_set(u8 cpu_spd);
@@ -1477,10 +1480,7 @@ static void fan_max_keepalive_fn(struct work_struct *work)
 static void fan_persist_work_fn(struct work_struct *work)
 {
 	struct omen_fan_persist st;
-	struct file *fp;
-	loff_t pos = 0;
 	ssize_t written;
-	int err;
 
 	mutex_lock(&fan_persist_mutex);
 	if (!fan_persist_pending_valid) {
@@ -1491,18 +1491,14 @@ static void fan_persist_work_fn(struct work_struct *work)
 	fan_persist_pending_valid = false;
 	mutex_unlock(&fan_persist_mutex);
 
-	fp = filp_open(FAN_STATE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (IS_ERR(fp)) {
-		pr_warn("fan state save failed: %ld\n", PTR_ERR(fp));
-		return;
-	}
-	written = kernel_write(fp, &st, sizeof(st), &pos);
-	err = filp_close(fp, NULL);
-	if (written != (ssize_t)sizeof(st))
+	written = omen_state_file_write(&fan_state_file, &st, sizeof(st));
+	if (written == -ENOENT)
+		return;	/* path could not be resolved at setup */
+	if (written < 0)
+		pr_warn("fan state save failed: %zd\n", written);
+	else if (written != (ssize_t)sizeof(st))
 		pr_warn("fan state save failed: write returned %zd of %zu bytes\n",
 			written, sizeof(st));
-	else if (err)
-		pr_warn("fan state save failed: close returned %d\n", err);
 }
 
 static void fan_persist_save(void)
@@ -1511,6 +1507,10 @@ static void fan_persist_save(void)
 
 	if (!fan_persist_ready)
 		return;
+
+	/* Resolve from process context; the save worker may not be able to. */
+	if (!fan_state_file.valid)
+		omen_state_file_get(&fan_state_file, FAN_STATE_PATH);
 
 	mutex_lock(&fan_persist_mutex);
 	mutex_lock(&fan_lock);
@@ -1861,90 +1861,6 @@ static ssize_t fan_curve_show(struct device *dev,
 	return n;
 }
 
-/* Word match that never reads past end. */
-static bool fan_curve_span_is(const char *s, const char *end, const char *word)
-{
-	size_t n = strlen(word);
-
-	if (s > end || (size_t)(end - s) < n)
-		return false;
-	if (memcmp(s, word, n))
-		return false;
-	if ((size_t)(end - s) == n)
-		return true;
-	return s[n] == '\n' || s[n] == '\r' || s[n] == ' ' || s[n] == '\t';
-}
-
-static const char *fan_skip_ws(const char *p, const char *end)
-{
-	while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
-		p++;
-	return p;
-}
-
-/* Decimal in [0, max]. Stops before the running total can wrap. */
-static int fan_parse_dec(const char **pp, const char *end, int max, int *out)
-{
-	const char *p = *pp;
-	unsigned int v = 0;
-	bool any = false;
-
-	if (max < 0)
-		return -EINVAL;
-	while (p < end && *p >= '0' && *p <= '9') {
-		unsigned int d = *p - '0';
-
-		if (v > (unsigned int)max / 10 ||
-		    (v == (unsigned int)max / 10 && d > (unsigned int)max % 10))
-			return -EINVAL;
-		v = v * 10u + d;
-		any = true;
-		p++;
-	}
-	if (!any)
-		return -EINVAL;
-	*out = (int)v;
-	*pp = p;
-	return 0;
-}
-
-/*
- * 0–100 is a percent (100 and "max" are the measured hardware max).
- * A number above 100 is an RPM, stored as the matching percent.
- * Only bytes in [s, end) are examined.
- */
-static int fan_curve_parse_speed(const char **pp, const char *end,
-				 int learned, int *pct)
-{
-	const char *p = *pp;
-	int v;
-
-	if (fan_curve_span_is(p, end, "max")) {
-		*pct = 100;
-		*pp = p + 3;
-		return 0;
-	}
-
-	if (fan_parse_dec(&p, end, 20000, &v))
-		return -EINVAL;
-	if (v <= 100) {
-		*pct = v;
-		*pp = p;
-		return 0;
-	}
-	if (learned < 1000 || learned > 20000)
-		return -EINVAL;
-	/* Round so the stored percent maps back onto the requested RPM. */
-	v = (int)(((s64)v * 100 + learned / 2) / learned);
-	if (v < 1)
-		v = 1;
-	if (v > 100)
-		v = 100;
-	*pct = v;
-	*pp = p;
-	return 0;
-}
-
 static int fan_curve_learned_for(bool gpu)
 {
 	int learned = gpu ? fan_learned_gpu_max : fan_learned_cpu_max;
@@ -1952,39 +1868,6 @@ static int fan_curve_learned_for(bool gpu)
 	if (learned < 1000 || learned > 20000)
 		learned = fan_learned_cpu_max;
 	return learned;
-}
-
-/* Fills temps/pcts. Does not touch the live curves. */
-static int fan_curve_parse_points(const char *buf, size_t count, int learned,
-				  int *temps, int *pcts, int *out_n)
-{
-	const char *end, *p;
-	int npt = 0;
-
-	if (!buf || count > PAGE_SIZE)
-		return -EINVAL;
-	end = buf + count;
-	p = fan_skip_ws(buf, end);
-	while (npt < MAX_CURVE_POINTS) {
-		int t, pct;
-
-		p = fan_skip_ws(p, end);
-		if (p >= end)
-			break;
-		if (fan_parse_dec(&p, end, 120, &t) || p >= end || *p != ':')
-			return -EINVAL;
-		p++;
-		if (fan_curve_parse_speed(&p, end, learned, &pct))
-			return -EINVAL;
-		temps[npt] = t;
-		pcts[npt] = pct;
-		npt++;
-	}
-	p = fan_skip_ws(p, end);
-	if (p < end || npt < 2)
-		return -EINVAL;
-	*out_n = npt;
-	return 0;
 }
 
 static void fan_curve_commit(struct omen_curve *c, const int *temps,
@@ -2316,28 +2199,13 @@ static ssize_t power_limits_store(struct device *dev,
 				  struct device_attribute *attr,
 				  const char *buf, size_t count)
 {
-	char line[32];
-	char extra;
 	unsigned int pl1, pl2;
 	int ret;
 
 	if (!power_limits_supported)
 		return -ENODEV;
 
-	if (strscpy(line, buf, sizeof(line)) < 0)
-		return -EINVAL;
-	strim(line);
-
-	if (sysfs_streq(line, "default") || sysfs_streq(line, "0 0")) {
-		pl1 = HP_POWER_LIMIT_DEFAULT;
-		pl2 = HP_POWER_LIMIT_DEFAULT;
-	} else if (sscanf(line, "%3u %3u %c", &pl1, &pl2, &extra) != 2) {
-		return -EINVAL;
-	}
-
-	if (pl1 > 254 || pl2 > 254)
-		return -EINVAL;
-	if (pl2 < pl1)
+	if (fan_parse_power_limits(buf, HP_POWER_LIMIT_DEFAULT, &pl1, &pl2))
 		return -EINVAL;
 
 	mutex_lock(&fan_lock);
@@ -2504,10 +2372,7 @@ static struct attribute_group fan_attr_group = {
 static void fan_max_rpm_save_work(struct work_struct *work)
 {
 	struct omen_max_rpm_state st;
-	struct file *fp;
-	loff_t pos = 0;
 	ssize_t written;
-	int err;
 
 	mutex_lock(&fan_max_rpm_mutex);
 	if (!fan_max_rpm_save_pending) {
@@ -2519,18 +2384,14 @@ static void fan_max_rpm_save_work(struct work_struct *work)
 	fan_max_rpm_save_pending = false;
 	mutex_unlock(&fan_max_rpm_mutex);
 
-	fp = filp_open(FAN_MAX_RPM_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-	if (IS_ERR(fp)) {
-		pr_warn("max rpm save failed: %ld\n", PTR_ERR(fp));
-		return;
-	}
-	written = kernel_write(fp, &st, sizeof(st), &pos);
-	err = filp_close(fp, NULL);
-	if (written != sizeof(st))
+	written = omen_state_file_write(&fan_max_rpm_file, &st, sizeof(st));
+	if (written == -ENOENT)
+		return;	/* path could not be resolved at setup */
+	if (written < 0)
+		pr_warn("max rpm save failed: %zd\n", written);
+	else if (written != (ssize_t)sizeof(st))
 		pr_warn("max rpm save failed: write returned %zd of %zu bytes\n",
 			written, sizeof(st));
-	else if (err)
-		pr_warn("max rpm save failed: close returned %d\n", err);
 	else
 		pr_info("max fan RPM stored: cpu %u gpu %u\n",
 			st.cpu_rpm, st.gpu_rpm);
@@ -2761,6 +2622,18 @@ int omen_fan_setup(struct platform_device *pdev)
 	if (fan_iface == OMEN_FAN_IF_VICTUS_S)
 		fan_victus_wmi_speed_set(HP_FAN_SPEED_AUTOMATIC);
 
+	/*
+	 * Resolve the state paths here, in probe context: workqueue lookups
+	 * of absolute /var/lib paths have been observed to fail with -ENOENT.
+	 */
+	ret = omen_state_file_get(&fan_state_file, FAN_STATE_PATH);
+	if (ret)
+		pr_warn("fan state path %s unavailable: %d\n", FAN_STATE_PATH, ret);
+	ret = omen_state_file_get(&fan_max_rpm_file, FAN_MAX_RPM_PATH);
+	if (ret)
+		pr_warn("max rpm state path %s unavailable: %d\n",
+			FAN_MAX_RPM_PATH, ret);
+
 	if (!fan_persist_load(&loaded))
 		have_persist = true;
 
@@ -2826,6 +2699,8 @@ void omen_fan_cleanup(void)
 	cancel_work_sync(&fan_persist_work);
 	flush_work(&fan_max_rpm_work);
 	cancel_work_sync(&fan_max_rpm_work);
+	omen_state_file_put(&fan_state_file);
+	omen_state_file_put(&fan_max_rpm_file);
 
 #if IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)
 	if (platform_profile_registered) {
