@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OMEN Keyboard Lighting
+Comment=Tray app for the HP OMEN RGB keyboard
+Exec=omen-tray
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;HardwareSettings;
+X-GNOME-Autostart-enabled=true

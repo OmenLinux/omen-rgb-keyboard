@@ -576,6 +576,23 @@ echo "gradient" | sudo tee /sys/devices/platform/omen-rgb-keyboard/rgb_zones/ani
 echo "5" | sudo tee /sys/devices/platform/omen-rgb-keyboard/rgb_zones/animation_speed
 ```
 
+## Tray App
+
+`tools/omen-tray` is a small system tray app (Python + PyQt6) for the lighting:
+per-zone colour pickers, brightness, animation mode and speed. The tray icon
+shows the current zone colours; left-click opens the settings window,
+right-click gives quick presets.
+
+```bash
+# PyQt6: python-pyqt6 (Arch), python3-pyqt6 (Fedora/Debian)
+./tools/omen-tray/install.sh --autostart   # installs to ~/.local, starts at login
+./tools/omen-tray/install.sh --uninstall
+```
+
+It writes the same `rgb_zones/` files as the shell examples above, so it needs
+the udev rule (`install-udev-rules.sh`) and your user in the `input` group.
+Gradient groups are not editable in the app yet; set them via `gradient_config`.
+
 ## Omen Key Mapping
 
 The driver intercepts the Omen key press and maps it to `KEY_MSDOS`, allowing you to bind custom shortcuts to it.
