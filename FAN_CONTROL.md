@@ -25,6 +25,15 @@ By default the **EC owns the fans** (automatic). `fan_curve` shows the reference
 
 **Max RPM:** the first time the driver loads with no stored measurement, it runs the fans at hardware max, reads the tach, and saves that CPU/GPU pair the same way animation settings are saved (`/var/lib/omen-rgb-keyboard/max_rpm`). On boards where that tach stays at 0 while max fan is held, the driver reads it again just after releasing max, and retries later in boot if the tach was not ready yet. `fan/max_rpm` shows those numbers. Every later load uses the stored value and does not measure again. Each curve's percent is a straight ramp up to that fan's max. **100** (or `max`) on a curve is that hardware max. The max-fan command spins both fans, so it is used only when every fan the driver is controlling asks for 100. A single fan at 100 gets the top manual speed for that fan. It releases when the curve drops below 100 (the 3°C band still applies). A manual `max_fan=1` is never cleared by this path.
 
+**No temperature:** if the driver cannot read the CPU temperature (no `k10temp` and no matching thermal zone), it does not guess. It leaves the fans to the EC and logs `no CPU temperature`, and the curve takes over again once a reading works.
+
+**Fan speed 0 (`fan_speed0_auto`):** on most Victus-S boards, fan speed 0 means "EC automatic", and the driver sends it to hand the fans back. Some ECs take 0 as a literal stop instead, which leaves both fans at 0 RPM (board 8E35, OMEN 16-ap0xxx; see issues #27 and #28). On those boards the driver never sends 0. It returns the fans to the EC by re-applying the current thermal profile, and curve percent 0 maps to the lowest speed in the BIOS fan table. The load log says which mode is active (`fan speed 0 is ...`). If your fans stop when you clear `max_fan`, write `fan_curve_enable=0`, or after the first-load max RPM probe, set this parameter and please report your board name (`cat /sys/class/dmi/id/board_name`):
+
+```
+# /etc/modprobe.d/omen_rgb_keyboard.conf
+options omen_rgb_keyboard fan_speed0_auto=0   # 0 = speed 0 stops the fans here, 1 = speed 0 is automatic, -1 = detect (default)
+```
+
 While `thermal_profile` is `performance`, AC plug/unplug re-sends PL1/PL2 defaults so the EC picks the correct wattage for the new power source (same fix as mainline `hp-wmi`).
 
 The PL1/PL2 "default" request (`0 0`) is only sent on the boards where mainline `hp-wmi` sends it (the Victus-S path; list in `src/fan/omen_fan.c`). Other firmware can apply `0 0` literally and set the CPU package limits to 0 W, which throttles the CPU and iGPU (seen on OMEN Transcend 14, board 8C58). On those boards explicit `PL1 PL2` values still work.
