@@ -24,10 +24,10 @@
  * built-in silent/normal/performance curves. Curve percent 0 means true
  * zero-RPM (WMI automatic), not the BIOS manual floor.
  *
- * Some Victus-S ECs (e.g. board 8E35) take fan speed 0 as a literal 0 RPM
- * instead of "automatic". On those boards the driver never sends 0: it hands
- * the fans back to the EC by re-applying the thermal profile, and curve
- * percent 0 maps to the lowest speed in the BIOS fan table.
+ * Some Victus-S ECs (e.g. boards 8746, 8E35) take fan speed 0 as a literal
+ * 0 RPM instead of "automatic". On those boards the driver never sends 0:
+ * it hands the fans back to the EC by re-applying the thermal profile, and
+ * curve percent 0 maps to the lowest speed in the BIOS fan table.
  *
  * Author: alessandromrc
  */
@@ -237,9 +237,10 @@ static struct omen_state_file fan_max_rpm_file;
 
 /*
  * Boards whose EC treats Victus-S fan speed 0 as a literal 0 RPM rather
- * than "automatic" (issue #27). Sending 0 there stops both fans.
+ * than "automatic" (issues #27, #37). Sending 0 there stops both fans.
  */
 static const char * const fan_speed0_stops_boards[] = {
+	"8746",	/* OMEN 15-dh1xxx (issue #37) */
 	"8E35",	/* OMEN 16-ap0xxx */
 };
 
