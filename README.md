@@ -76,6 +76,15 @@ Inspired by the original [hp-omen-linux-module](https://github.com/pelrun/hp-ome
 - [Omen Key Mapping](KEY_MAPPING.md) — shortcuts, remapping the Omen key, Fn-F4
 - [Troubleshooting](TROUBLESHOOTING.md) — module loading, missing zones, Secure Boot
 
+## User-made tools
+
+Community projects built around this driver.
+
+> [!WARNING]
+> These tools are community-made scripts and programs, maintained by their authors and not by this project. We do not review or audit them, so we make no claims about their security or safety. Check the code yourself before running anything, and use it at your own risk.
+
+- [omen-tray](https://github.com/Gr33nOpo55um/omen-tray)
+
 ## Installation
 
 ### Prerequisites
