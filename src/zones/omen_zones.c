@@ -540,6 +540,36 @@ static ssize_t mute_state_set(struct device *dev, struct device_attribute *attr,
 }
 
 static DEVICE_ATTR(mute_state, 0664, mute_state_show, mute_state_set);
+
+/*
+ * The codec, and with it the in-tree quirk's hda::mute, usually probes after
+ * this driver, so whether the mute attrs belong here is unknown when the
+ * group is created. They are always in the array and stay hidden until
+ * omen_hda_led claims the codec; sysfs_update_group() then re-evaluates
+ * is_visible and adds or drops the files.
+ */
+static bool mute_attrs_enabled;
+
+static umode_t zone_attr_is_visible(struct kobject *kobj,
+				    struct attribute *attr, int n)
+{
+	if (attr == &dev_attr_mute_led.attr ||
+	    attr == &dev_attr_mute_state.attr)
+		return mute_attrs_enabled ? attr->mode : 0;
+
+	return attr->mode;
+}
+
+void omen_zones_mute_attrs_enable(bool enable)
+{
+	if (!zone_platform_dev || mute_attrs_enabled == enable)
+		return;
+
+	mute_attrs_enabled = enable;
+	if (sysfs_update_group(&zone_platform_dev->dev.kobj,
+			       &zone_attribute_group))
+		pr_warn("Failed to update mute LED attributes\n");
+}
 #endif /* CONFIG_OMEN_HDA_LED */
 
 int fourzone_setup(struct platform_device *dev)
@@ -622,11 +652,10 @@ int fourzone_setup(struct platform_device *dev)
 	zone_attrs[ZONE_COUNT + 7] = NULL;
 
 #ifdef CONFIG_OMEN_HDA_LED
-	if (omen_hda_led_available()) {
-		zone_attrs[ZONE_COUNT + 7] = &dev_attr_mute_led.attr;
-		zone_attrs[ZONE_COUNT + 8] = &dev_attr_mute_state.attr;
-		zone_attrs[ZONE_COUNT + 9] = NULL;
-	}
+	zone_attrs[ZONE_COUNT + 7] = &dev_attr_mute_led.attr;
+	zone_attrs[ZONE_COUNT + 8] = &dev_attr_mute_state.attr;
+	zone_attrs[ZONE_COUNT + 9] = NULL;
+	zone_attribute_group.is_visible = zone_attr_is_visible;
 #endif
 
 	zone_attribute_group.attrs = zone_attrs;
@@ -671,8 +700,14 @@ err_free_dev_attrs:
 void fourzone_cleanup(void)
 {
 	/* Remove sysfs group before freeing backing memory */
-	if (zone_platform_dev)
+	if (zone_platform_dev) {
 		sysfs_remove_group(&zone_platform_dev->dev.kobj, &zone_attribute_group);
+		zone_platform_dev = NULL;
+	}
+
+#ifdef CONFIG_OMEN_HDA_LED
+	mute_attrs_enabled = false;
+#endif
 
 	/* Free allocated zone attribute names */
 	if (zone_dev_attrs) {

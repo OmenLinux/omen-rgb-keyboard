@@ -28,6 +28,7 @@
 #include <sound/hwdep.h>
 
 #include "omen_hda_led.h"
+#include "omen_zones.h"
 
 /*
  * The in-tree Realtek quirks (see bugzilla.kernel.org #214735) expose
@@ -432,6 +433,7 @@ static void omen_hda_led_codec_ready(void)
 	led_last_suspended_time =
 		pm_runtime_suspended_time(&omen_codec->core.dev);
 	omen_hda_led_set_internal(use_external_mute ? external_mute_state : false);
+	omen_zones_mute_attrs_enable(true);
 	queue_delayed_work(system_power_efficient_wq, &led_resync_work,
 			   msecs_to_jiffies(LED_RESYNC_INTERVAL_MS));
 }
@@ -474,6 +476,18 @@ static void codec_retry_work_handler(struct work_struct *work)
 {
 	struct hda_codec *codec;
 
+	/*
+	 * The in-tree Realtek quirk may register hda::mute only after the
+	 * check in omen_hda_led_init(), and the codec usually shows up on a
+	 * retry, so the check has to be repeated here: otherwise this path
+	 * grabs the same coefficient the kernel already drives.
+	 */
+	if (kernel_mute_led_exists()) {
+		pr_info("Kernel drives the mute LED via hda::mute; stopping codec discovery\n");
+		codec_retry_count = 0;
+		return;
+	}
+
 	codec_retry_count++;
 
 	pr_debug("Retry attempt %d/%d: searching for HDA codec\n",
@@ -483,6 +497,14 @@ static void codec_retry_work_handler(struct work_struct *work)
 	codec = find_suitable_hda_codec();
 
 	if (codec) {
+		/* The quirk can register between the check above and this point. */
+		if (kernel_mute_led_exists()) {
+			pr_info("Kernel registered hda::mute meanwhile; not taking over the mute LED\n");
+			release_hda_codec_ref(codec);
+			codec_retry_count = 0;
+			return;
+		}
+
 		pr_info("HDA codec found on retry attempt %d\n", codec_retry_count);
 		pr_info("HDA LED control initialized successfully (after retry)\n");
 		pr_info("Mute LED will be controlled via userspace daemon (PipeWire/Bluetooth)\n");
@@ -582,6 +604,8 @@ void omen_hda_led_cleanup(void)
 {
 	if (!hda_led_initialized)
 		return;
+
+	omen_zones_mute_attrs_enable(false);
 
 	if (led_pm_notifier_registered) {
 		unregister_pm_notifier(&omen_hda_led_pm_nb);
