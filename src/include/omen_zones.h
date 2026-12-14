@@ -154,5 +154,21 @@ int fourzone_setup(struct platform_device *dev);
  */
 void fourzone_cleanup(void);
 
+/**
+ * omen_zones_mute_attrs_enable - Show or hide the mute LED sysfs attributes
+ * @enable: true once the driver actually owns the HDA codec
+ *
+ * The attributes exist in the group only when CONFIG_OMEN_HDA_LED is set and
+ * stay invisible until the driver drives the mute LED, so a machine where the
+ * in-tree quirk owns hda::mute never exposes them.
+ */
+#ifdef CONFIG_OMEN_HDA_LED
+void omen_zones_mute_attrs_enable(bool enable);
+#else
+static inline void omen_zones_mute_attrs_enable(bool enable)
+{
+}
+#endif
+
 #endif /* OMEN_ZONES_H */
 
